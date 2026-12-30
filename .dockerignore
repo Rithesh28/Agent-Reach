@@ -1,0 +1,19 @@
+# Exclude everything by default.
+**
+
+# Include only files required by the Dockerfile.
+!Dockerfile
+!pyproject.toml
+!README.md
+!constraints.txt
+!agent_reach/
+!agent_reach/**
+
+# Exclude generated Python artifacts.
+**/__pycache__/
+**/*.pyc
+**/*.pyo
+**/.env
+**/.env.*
+**/*.pem
+**/*.key

@@ -1,3 +1,15 @@
+> **Instagram AI Analyzer V2.0.3 - Custom Integration**
+>
+> This fork adds multimodal Instagram Reel analysis, local Whisper
+> transcription, vision inference, MCP tools and Docker deployment.
+>
+> [View the integration documentation](custom_integration/README.md)
+>
+> The original upstream Agent Reach README is retained below.
+
+---
+
+
 
 <h1 align="center">👁️ Agent Reach</h1>
 

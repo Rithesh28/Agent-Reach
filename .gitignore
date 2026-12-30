@@ -16,3 +16,58 @@ build/
 # Claude Code personal permission settings — local only, never commit
 .claude/settings.local.json
 uv.lock
+
+
+# ==========================================
+# Custom Instagram integration - local only
+# ==========================================
+
+# Backups and development artifacts
+/backups/
+/staging/
+/vision_previews/
+*.bak
+*.backup
+*.tmp
+*.pre-mcp
+*.deploy.tmp
+
+# Generated media and runtime data
+/*_contact.jpg
+/media/
+/models/
+/downloads/
+/results_v2/
+/visual_batches/
+/optimized_batches/
+/frames_v2/
+*.mp4
+*.wav
+*.webm
+*.mkv
+
+# Credentials and private configuration
+.env.*
+!.env.example
+/secrets/
+**/freellmapi_api_key
+*.pem
+*.key
+*.pfx
+*.p12
+cookies.json
+cookies.txt
+browser_profile/
+claude_desktop_config.json
+
+# Python model and cache artifacts
+*.safetensors
+*.onnx
+*.pt
+*.pth
+*.ckpt
+__pycache__/
+
+# Local editor settings
+.vscode/
+.idea/

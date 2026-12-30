@@ -1,0 +1,28 @@
+name: agent-reach-instagram
+
+services:
+  instagram:
+    image: agent-reach:instagram-v2.0.3
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: agent-reach-instagram
+    restart: unless-stopped
+    working_dir: /app
+    command: ["sleep", "infinity"]
+
+    volumes:
+      - instagram-data:/root/.agent-reach
+      - instagram-models:/app/models
+      - instagram-media:/app/media
+      - instagram-secrets:/run/secrets:ro
+      - ./custom_integration:/app/custom_integration:ro
+
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+volumes:
+  instagram-data:
+  instagram-models:
+  instagram-media:
+  instagram-secrets:

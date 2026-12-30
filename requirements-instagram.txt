@@ -1,0 +1,9 @@
+# Additional dependencies for Instagram Analyzer V2.0.3.
+# Install the upstream Agent Reach package separately.
+# The Dockerfile installs these same pinned versions.
+
+faster-whisper==1.2.1
+ctranslate2==4.9.5
+av==15.1.0
+mcp==1.30.0
+Pillow==13.0.0

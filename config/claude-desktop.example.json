@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "agent-reach-instagram": {
+      "command": "docker",
+      "args": [
+        "exec",
+        "-i",
+        "agent-reach-instagram",
+        "python",
+        "-B",
+        "/app/custom_integration/mcp_server.py"
+      ]
+    }
+  }
+}
