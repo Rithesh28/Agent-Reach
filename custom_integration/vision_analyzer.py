@@ -19,17 +19,25 @@ API_ENDPOINT = f"{BASE_URL}/v1/chat/completions"
 
 SECRET_PATH = Path("/run/secrets/freellmapi_api_key")
 
-PRIMARY_MODEL = "agnes-2.5-flash"
-FALLBACK_MODEL = "gemini-3.1-flash-lite"
-RESERVE_MODEL = "gemini-robotics-er-2-preview"
+# v2.0.4 Model Hierarchy
+# Primary: gemini-3.1-flash-lite (verified working)
+# Fallback: gemini-robotics-er-2-preview (verified working)
+# Legacy optional: agnes-2.5-flash (explicit selection only, not in automatic fallback)
+PRIMARY_MODEL = "gemini-3.1-flash-lite"
+FALLBACK_MODEL = "gemini-robotics-er-2-preview"
+LEGACY_MODEL = "agnes-2.5-flash"
 
-MODEL = PRIMARY_MODEL
-REQUEST_TIMEOUT = 120
+# Approved models for selection - excludes LEGACY_MODEL from automatic fallback
+APPROVED_MODELS = (PRIMARY_MODEL, FALLBACK_MODEL, LEGACY_MODEL)
+AUTO_FALLBACK_MODELS = (PRIMARY_MODEL, FALLBACK_MODEL)
+
+DEFAULT_REQUEST_TIMEOUT = 120
+MIN_VIABLE_BUDGET_SECONDS = 15  # Minimum time needed for a meaningful request
+FALLBACK_RESERVE_SECONDS = 18   # Reserved time for fallback attempt (min_viable + retry_delay)
 MAX_IMAGE_DIMENSION = 1920
 JPEG_QUALITY = 85
 MAX_RESPONSE_TOKENS = 2048
 MAX_INPUT_BYTES = 20 * 1024 * 1024
-
 
 VISION_PROMPT = """
 Analyze the supplied sampled Instagram video frames.
@@ -280,18 +288,99 @@ def parse_visual_response(content):
     return result
 
 
-def analyze_visuals(image_path, model=None):
-    """Perform visual inference using an explicit model."""
+def _parse_retry_after(headers) -> float | None:
+    """
+    Parse Retry-After header from HTTP response.
+
+    Supports both integer seconds and HTTP-date formats.
+    Returns delay in seconds, or None if header is missing/malformed.
+    """
+    if headers is None:
+        return None
+
+    retry_after = headers.get("Retry-After") or headers.get("retry-after")
+    if not retry_after:
+        return None
+
+    retry_after = retry_after.strip()
+    if not retry_after:
+        return None
+
+    # Try integer seconds format
+    try:
+        delay = int(retry_after)
+        if delay < 0:
+            return None
+        # Cap at reasonable maximum (5 minutes)
+        return min(float(delay), 300.0)
+    except ValueError:
+        pass
+
+    # Try HTTP-date format (RFC 7231)
+    # Example: "Wed, 21 Oct 2015 07:28:00 GMT"
+    try:
+        import email.utils
+        import time as time_module
+        retry_date = email.utils.parsedate_to_datetime(retry_after)
+        if retry_date is None:
+            return None
+        now = time_module.time()
+        delay = retry_date.timestamp() - now
+        if delay <= 0:
+            return 0.0
+        return min(delay, 300.0)
+    except (ValueError, TypeError, AttributeError):
+        pass
+
+    return None
+
+
+def _classify_http_error(code: int, headers=None) -> tuple[str, bool, float | None]:
+    """
+    Classify HTTP error code into category and retryability.
+
+    Returns:
+        tuple: (error_category, retryable, retry_after_seconds)
+    """
+    retry_after = _parse_retry_after(headers)
+
+    if code == 429:
+        return ("rate_limited", False, retry_after)
+    if code == 401:
+        return ("authentication_failed", False, retry_after)
+    if code == 403:
+        return ("authorization_failed", False, retry_after)
+    if code == 408:
+        return ("request_timeout", True, retry_after)
+    if code in (500, 502, 503, 504):
+        return ("provider_error", True, retry_after)
+    return ("http_error", code in (408, 500, 502, 503, 504), retry_after)
+
+
+def analyze_visuals(image_path, model=None, request_timeout=None):
+    """
+    Perform visual inference using an explicit model.
+
+    Args:
+        image_path: Path to the image file
+        model: Model identifier (must be in APPROVED_MODELS)
+        request_timeout: Optional per-request timeout in seconds.
+                        If None, uses DEFAULT_REQUEST_TIMEOUT.
+
+    Returns:
+        Structured result dictionary with analysis or error details.
+    """
 
     start = time.perf_counter()
 
-    requested_model = MODEL if model is None else model
+    requested_model = PRIMARY_MODEL if model is None else model
     provider_model = None
     http_code = None
     finish_reason = None
     stage = "model_selection"
+    timeout_used = DEFAULT_REQUEST_TIMEOUT if request_timeout is None else request_timeout
 
-    def failure(category, message, retryable=False):
+    def failure(category, message, retryable=False, **extra):
 
         return {
             "ok": False,
@@ -306,16 +395,13 @@ def analyze_visuals(image_path, model=None):
             "response_time_seconds": round(
                 time.perf_counter() - start, 3
             ),
-            "analysis": None
+            "analysis": None,
+            **extra
         }
 
     try:
 
-        if requested_model not in (
-            PRIMARY_MODEL,
-            FALLBACK_MODEL,
-            RESERVE_MODEL
-        ):
+        if requested_model not in APPROVED_MODELS:
             return failure(
                 "invalid_model",
                 "Unapproved vision model."
@@ -377,7 +463,7 @@ def analyze_visuals(image_path, model=None):
 
         with opener.open(
             request,
-            timeout=REQUEST_TIMEOUT
+            timeout=timeout_used
         ) as response:
 
             http_code = response.status
@@ -443,13 +529,13 @@ def analyze_visuals(image_path, model=None):
     except urllib.error.HTTPError as exc:
 
         http_code = exc.code
+        category, retryable, retry_after = _classify_http_error(exc.code, exc.headers)
 
         return failure(
-            "http_error",
+            category,
             f"Vision API returned HTTP {exc.code}",
-            retryable=exc.code in {
-                408, 500, 502, 503, 504
-            }
+            retryable=retryable,
+            retry_after_seconds=retry_after
         )
 
     except VisionResponseError as exc:
@@ -472,6 +558,23 @@ def analyze_visuals(image_path, model=None):
         return failure(
             "local_processing_error",
             "Local data decoding failed."
+        )
+
+    except urllib.error.URLError as exc:
+
+        # Connection errors, DNS failures, etc.
+        return failure(
+            "transport_error",
+            f"Network error: {type(exc.reason).__name__}",
+            retryable=True
+        )
+
+    except TimeoutError:
+
+        return failure(
+            "request_timeout",
+            "Request timed out.",
+            retryable=True
         )
 
     except Exception as exc:
@@ -502,9 +605,22 @@ if __name__ == "__main__":
         help="Path to the image or contact sheet"
     )
 
+    parser.add_argument(
+        "--model",
+        choices=APPROVED_MODELS,
+        help="Override the default model"
+    )
+
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=DEFAULT_REQUEST_TIMEOUT,
+        help=f"Request timeout in seconds (default: {DEFAULT_REQUEST_TIMEOUT})"
+    )
+
     args = parser.parse_args()
 
-    result = analyze_visuals(args.image)
+    result = analyze_visuals(args.image, model=args.model, request_timeout=args.timeout)
 
     print(
         json.dumps(

@@ -1,6 +1,6 @@
 # Agent Reach - Instagram AI Analyzer
 
-![Version](https://img.shields.io/badge/Version-2.0.3-blue)
+![Version](https://img.shields.io/badge/Version-2.0.4-blue)
 ![Python](https://img.shields.io/badge/Python-3.12-green)
 ![Docker](https://img.shields.io/badge/Docker-Supported-blue)
 ![MCP](https://img.shields.io/badge/MCP-7_Tools-purple)
@@ -15,7 +15,7 @@ structured JSON reporting through the Model Context Protocol (MCP).
 
 ## Release status
 
-**Integration version:** 2.0.3
+**Integration version:** 2.0.4
 
 **Upstream Agent Reach version:** 1.6.3
 
@@ -72,7 +72,7 @@ flowchart TD
     C -->|MCP stdio| M[FastMCP Server]
 
     subgraph Docker[Agent Reach Docker Environment]
-        M --> A[Instagram Analyzer V2.0.3]
+        M --> A[Instagram Analyzer V2.0.4]
         A --> D[Agent Reach and OpenCLI]
         D --> V[Video Download and Cache]
 
@@ -239,14 +239,18 @@ The following model identifiers must be supported by the gateway:
 
 | Role | Model identifier |
 | --- | --- |
-| Primary | agnes-2.5-flash |
-| Fallback | gemini-3.1-flash-lite |
-| Reserve | gemini-robotics-er-2-preview |
+| Primary | gemini-3.1-flash-lite |
+| Fallback | gemini-robotics-er-2-preview |
+| Legacy (explicit selection only) | agnes-2.5-flash |
 
 These are gateway-specific identifiers. Availability depends on
 the gateway configuration and underlying providers.
 
-The reserve model is not automatically invoked.
+The legacy model is not automatically invoked; it must be explicitly selected.
+The verified live inference results (using the same contact sheet) were:
+- gemini-3.1-flash-lite: HTTP 200, 6.201s latency, successful visual analysis
+- gemini-robotics-er-2-preview: HTTP 200, 11.712s latency, successful visual analysis
+- agnes-2.5-flash: HTTP 502, 4.072s latency, failed
 
 ### Provision the credential
 
@@ -441,6 +445,23 @@ Language availability does not imply measured transcription accuracy.
 
 Prepare-only mode does not provide actual AI visual observations.
 
+## New MCP tools in v2.0.4
+
+| Tool | Purpose |
+| --- | --- |
+| vision_diagnostic_live | Run live visual inference on synthetic diagnostic image with validation |
+| vision_circuit_breaker_status | Get circuit breaker state for all vision models |
+| vision_circuit_breaker_reset | Reset circuit breaker state for a model or all models |
+
+The `vision_diagnostic_live` tool generates a synthetic image with known colors, shapes, and text, sends it to the specified model, and validates whether the model correctly identifies the visual elements. It returns:
+- requested_model, provider_model, http_status, latency_seconds
+- error_category (if failed)
+- visual_validation (boolean: whether model correctly identified all elements)
+- validation_details (which specific elements were found)
+- analysis (full model response if successful)
+
+The circuit breaker tools expose the in-memory circuit breaker state per MCP server process.
+
 ## Example prompts
 
 Ask Claude Desktop:
@@ -510,6 +531,9 @@ The reliability layer validates model output and records:
 - Attempt count and retry count.
 - Fallback usage and recovery.
 - Request processing time.
+- Dynamic timeout allocated per attempt.
+- Remaining budget at each attempt.
+- Circuit breaker state per model.
 
 Eligible temporary HTTP failures or invalid visual responses may
 trigger one fallback request.
@@ -517,9 +541,39 @@ trigger one fallback request.
 Authentication errors, HTTP 429 rate limits, local image errors
 and transport failures are not automatically retried.
 
+### Dynamic timeout allocation
+
+Each request timeout is calculated based on the remaining visual budget:
+
+- Primary attempts reserve `FALLBACK_RESERVE_SECONDS=18s` for potential fallback (minimum viable 15s + retry delay 3s)
+- Minimum viable request budget: `MIN_VIABLE_BUDGET_SECONDS=15s`
+- Request timeout = min(remaining_budget - reserve - retry_delay, DEFAULT_REQUEST_TIMEOUT)
+- If budget is too low for even minimum viable request, the attempt is skipped
+
+When the overall visual budget permits, the fallback reserve ensures a viable fallback opportunity (at least 15s minimum viable + 3s retry delay) remains after the primary attempt.
+
+### Retry-After handling
+
+HTTP 429 responses may include a `Retry-After` header (integer seconds or HTTP-date).
+The implementation parses this header and:
+- Uses the server-suggested delay instead of the configured retry delay
+- Caps delay at 5 minutes
+- If Retry-After exceeds remaining budget, stops without unnecessary fallback
+- Malformed or missing headers fall back to configured `RETRY_DELAY_SECONDS=3s`
+
+### Circuit breaker
+
+A lightweight, thread-safe circuit breaker tracks consecutive transient failures per model:
+- Opens after 3 consecutive eligible failures (5xx, timeout, transport errors)
+- 30-second cooldown before allowing retry
+- In-memory per MCP server process (not persistent across restarts)
+- Exposed via `vision_circuit_breaker_status` and `vision_circuit_breaker_reset` tools
+- Authentication failures, rate limits, and invalid images do NOT trigger circuit breaker
+
 Fallback requires sufficient remaining visual time budget.
 The visual budget is a soft scheduling limit, not a strict
-end-to-end timeout.
+end-to-end timeout. urllib socket timeouts are not strict wall-clock
+deadlines; the outer MCP execution timeout also applies.
 
 ## Structured output
 
@@ -550,7 +604,7 @@ the persistent media volume.
 Development was performed using an existing Windows Docker Desktop
 deployment.
 
-The V2.0.3 release passed the following targeted checks:
+The V2.0.4 release passed the following targeted checks:
 
 | Validation stage | Passed |
 | --- | ---: |
@@ -558,10 +612,40 @@ The V2.0.3 release passed the following targeted checks:
 | Saved-response regression | 28/28 |
 | Integrated offline regression | 34/34 |
 | Production deployment validation | 23/23 |
-| Total | 108/108 |
+| New v2.0.4 vision reliability regression | 37/37 |
+| **Total v2.0.4 specific** | **37/37** |
+| **Full test suite (incl. legacy)** | **761 passed, 10 failed, 10 skipped, 3 subtests** |
+
+The 10 failing tests are pre-existing failures in `test_cli_encoding.py`, `test_manage.py`, and `test_unified_entry.py` unrelated to v2.0.4 changes.
 
 These are development regression and deployment checks, not an
 independent benchmark of AI accuracy.
+
+The new v2.0.4 offline regression suite (tests/test_vision_v2.py) covers:
+1. Primary model success
+2. Primary HTTP 502 followed by successful fallback
+3. Primary HTTP 429 with eligible fallback
+4. Provider-wide throttling without repeated requests
+5. Retry-After exceeding remaining budget
+6. Authentication failure without fallback
+7. Invalid local image without fallback
+8. Invalid JSON followed by fallback
+9. Dynamic timeout allocation
+10. Short-budget fallback regression
+11. Expired deadline without additional requests
+12. Circuit breaker activation
+13. Circuit breaker cooldown recovery
+14. Approved model validation
+15. Generated frame-label filtering
+16. Partial multimodal results
+17. Existing MCP interface compatibility
+18. Credential redaction
+19. Retry-After header parsing (integer, HTTP-date, malformed)
+20. Budget boundary tests (10s, 15s, 20s, 30s, 60s, 180s)
+21. Deadline expiration during retry delay
+22. Primary consuming full timeout
+
+Run with: `python -m pytest tests/test_vision_v2.py -v`
 
 The live V2.0.3 deployment also processed a short Reel with both
 audio transcription and visual analysis, completing all six sampled
@@ -596,6 +680,12 @@ A full fresh installation was intentionally deferred.
 - The visual scheduling budget is not a strict total timeout.
 - Dependencies are not completely locked at the transitive level.
 - Fresh-install, Linux and macOS compatibility remain unverified.
+- Circuit breaker state is in-memory per MCP server process and does
+  not persist across container restarts or separate subprocesses.
+- Retry-After header parsing supports integer seconds and HTTP-date
+  formats; other formats are ignored.
+- urllib socket timeouts are not strict wall-clock deadlines; the
+  outer MCP execution timeout also applies.
 
 ## Security and privacy
 

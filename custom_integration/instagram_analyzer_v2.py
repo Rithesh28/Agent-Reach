@@ -25,7 +25,7 @@ import vision_reliability as reliability
 BASE_DIR = Path("/app/media/instagram")
 RESULT_DIR = BASE_DIR / "results_v2"
 
-VERSION = '2.0.3'
+VERSION = '2.0.4'
 
 MAX_VIDEO_DURATION = 600
 DEFAULT_VISUAL_BATCHES = 4
