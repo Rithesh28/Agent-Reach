@@ -294,6 +294,7 @@ def _parse_retry_after(headers) -> float | None:
 
     Supports both integer seconds and HTTP-date formats.
     Returns delay in seconds, or None if header is missing/malformed.
+    No upper bound is applied; the caller is responsible for budget-aware handling.
     """
     if headers is None:
         return None
@@ -311,8 +312,7 @@ def _parse_retry_after(headers) -> float | None:
         delay = int(retry_after)
         if delay < 0:
             return None
-        # Cap at reasonable maximum (5 minutes)
-        return min(float(delay), 300.0)
+        return float(delay)
     except ValueError:
         pass
 
@@ -328,7 +328,7 @@ def _parse_retry_after(headers) -> float | None:
         delay = retry_date.timestamp() - now
         if delay <= 0:
             return 0.0
-        return min(delay, 300.0)
+        return delay
     except (ValueError, TypeError, AttributeError):
         pass
 

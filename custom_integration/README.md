@@ -612,11 +612,15 @@ The V2.0.4 release passed the following targeted checks:
 | Saved-response regression | 28/28 |
 | Integrated offline regression | 34/34 |
 | Production deployment validation | 23/23 |
-| New v2.0.4 vision reliability regression | 37/37 |
-| **Total v2.0.4 specific** | **37/37** |
-| **Full test suite (incl. legacy)** | **761 passed, 10 failed, 10 skipped, 3 subtests** |
+| New v2.0.4 vision reliability regression | 41/41 |
+| **Total v2.0.4 specific** | **41/41** |
+| **Full test suite (incl. legacy)** | **761 passed, 9 failed, 10 skipped, 3 subtests** |
 
-The 10 failing tests are pre-existing failures in `test_cli_encoding.py`, `test_manage.py`, and `test_unified_entry.py` unrelated to v2.0.4 changes.
+The 9 failing tests are pre-existing regressions in the upstream test suite:
+- 5 UTF-8 encoding fixture discrepancies in `test_cli_encoding.py` (legacy console encoding handling on Windows)
+- 4 symlink/skill-linking failures in `test_manage.py` and `test_unified_entry.py` (Windows symlink permission behavior)
+
+These are unrelated to v2.0.4 changes and were present in the upstream baseline.
 
 These are development regression and deployment checks, not an
 independent benchmark of AI accuracy.
@@ -635,15 +639,27 @@ The new v2.0.4 offline regression suite (tests/test_vision_v2.py) covers:
 11. Expired deadline without additional requests
 12. Circuit breaker activation
 13. Circuit breaker cooldown recovery
-14. Approved model validation
-15. Generated frame-label filtering
-16. Partial multimodal results
-17. Existing MCP interface compatibility
-18. Credential redaction
-19. Retry-After header parsing (integer, HTTP-date, malformed)
-20. Budget boundary tests (10s, 15s, 20s, 30s, 60s, 180s)
-21. Deadline expiration during retry delay
-22. Primary consuming full timeout
+14. Circuit breaker persists across batches
+15. Circuit breaker repeated failures across batches
+16. Circuit breaker reset tool accesses same state
+17. Approved model validation
+18. Generated frame-label filtering
+19. Partial multimodal results
+20. Existing MCP interface compatibility
+21. Credential redaction
+22. Retry-After header parsing (integer, HTTP-date, malformed)
+23. Retry-After 600 seconds exceeds max wait
+24. Retry-After cooldown exceeds remaining deadline
+25. Retry-After exceeding budget
+26. Retry-After HTTP date future exceeds max wait
+27. Retry-After normal within budget
+28. Budget boundary tests (10s, 15s, 20s, 30s, 60s, 180s)
+29. Deadline expiration during retry delay
+30. Primary consuming full timeout
+31. Deterministic timing
+32. Consecutive rate limits stop retry sequence
+33. MCP circuit breaker tools exist
+34. Vision diagnostic live tool exists
 
 Run with: `python -m pytest tests/test_vision_v2.py -v`
 

@@ -393,7 +393,176 @@ class TestVisionAnalyzer(unittest.TestCase):
     @patch('vision_analyzer.prepare_image')
     @patch('vision_analyzer.load_api_key')
     @patch('urllib.request.build_opener')
-    def test_authentication_failure_no_fallback(self, mock_build_opener, mock_load_key, mock_prepare_image):
+    @patch('time.sleep')
+    def test_retry_after_600_seconds_exceeds_max_wait(self, mock_sleep, mock_build_opener, mock_load_key, mock_prepare_image):
+        """Test Retry-After of 600 seconds (exceeds 300s max wait)"""
+        mock_load_key.return_value = "test-api-key"
+        mock_prepare_image.return_value = {
+            "data_url": "data:image/jpeg;base64,test",
+            "width": 800, "height": 600, "size_bytes": 10000
+        }
+
+        # HTTP 429 with Retry-After: 600 seconds (exceeds 300s max)
+        headers = {"Retry-After": "600"}
+        responses = [
+            make_http_error(429, "Rate Limited", headers),
+            make_mock_response(200, SUCCESS_RESPONSE)
+        ]
+        mock_build_opener.return_value = make_mock_opener(responses)
+
+        deadline = time.perf_counter() + 650  # Plenty of budget
+        result = reliability.analyze_with_retry(TEST_IMAGE_PATH, deadline=deadline)
+
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["fallback_used"])
+        # Should have captured the full 600 seconds in telemetry
+        retry_after = result["attempt_history"][0].get("retry_after_seconds")
+        self.assertEqual(retry_after, 600.0)
+        # Should NOT have slept (stopped before waiting)
+        mock_sleep.assert_not_called()
+        # Stop reason should indicate max wait exceeded
+        self.assertEqual(result["stop_reason"], "retry_after_exceeds_max_wait")
+
+    @patch('vision_analyzer.prepare_image')
+    @patch('vision_analyzer.load_api_key')
+    @patch('urllib.request.build_opener')
+    @patch('time.sleep')
+    def test_retry_after_http_date_future_exceeds_max_wait(self, mock_sleep, mock_build_opener, mock_load_key, mock_prepare_image):
+        """Test HTTP-date Retry-After more than 5 minutes in the future (exceeds 300s max)"""
+        mock_load_key.return_value = "test-api-key"
+        mock_prepare_image.return_value = {
+            "data_url": "data:image/jpeg;base64,test",
+            "width": 800, "height": 600, "size_bytes": 10000
+        }
+
+        # HTTP 429 with Retry-After in HTTP-date format (10 minutes in future)
+        import time as time_module
+        future_time = time_module.time() + 600  # 10 minutes in future
+        import email.utils
+        http_date = email.utils.formatdate(future_time, usegmt=True)
+        headers = {"Retry-After": http_date}
+
+        responses = [
+            make_http_error(429, "Rate Limited", headers),
+            make_mock_response(200, SUCCESS_RESPONSE)
+        ]
+        mock_build_opener.return_value = make_mock_opener(responses)
+
+        deadline = time.perf_counter() + 700  # Plenty of budget
+        result = reliability.analyze_with_retry(TEST_IMAGE_PATH, deadline=deadline)
+
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["fallback_used"])
+        # Should have captured ~600 seconds in telemetry
+        retry_after = result["attempt_history"][0].get("retry_after_seconds")
+        self.assertIsNotNone(retry_after)
+        self.assertGreaterEqual(retry_after, 550.0)
+        self.assertLessEqual(retry_after, 650.0)
+        # Should NOT have slept (stopped before waiting)
+        mock_sleep.assert_not_called()
+        # Stop reason should indicate max wait exceeded
+        self.assertEqual(result["stop_reason"], "retry_after_exceeds_max_wait")
+
+    @patch('vision_analyzer.prepare_image')
+    @patch('vision_analyzer.load_api_key')
+    @patch('urllib.request.build_opener')
+    @patch('time.sleep')
+    def test_retry_after_cooldown_exceeds_remaining_deadline(self, mock_sleep, mock_build_opener, mock_load_key, mock_prepare_image):
+        """Test cooldown exceeding remaining deadline"""
+        mock_load_key.return_value = "test-api-key"
+        mock_prepare_image.return_value = {
+            "data_url": "data:image/jpeg;base64,test",
+            "width": 800, "height": 600, "size_bytes": 10000
+        }
+
+        # HTTP 429 with Retry-After: 60 seconds, but only 10 seconds budget remains
+        headers = {"Retry-After": "60"}
+        responses = [
+            make_http_error(429, "Rate Limited", headers),
+            make_mock_response(200, SUCCESS_RESPONSE)
+        ]
+        mock_build_opener.return_value = make_mock_opener(responses)
+
+        deadline = time.perf_counter() + 10  # Only 10 seconds total budget
+        result = reliability.analyze_with_retry(TEST_IMAGE_PATH, deadline=deadline)
+
+        self.assertFalse(result["ok"])
+        # Should stop due to insufficient retry budget (Retry-After 60s > remaining ~10s)
+        self.assertIn(result["stop_reason"], ["insufficient_retry_budget", "time_budget_exhausted"])
+        # Should not have attempted fallback
+        self.assertEqual(len(result["attempt_history"]), 1)
+        # Should not have slept (stopped before sleeping)
+        mock_sleep.assert_not_called()
+
+    @patch('vision_analyzer.prepare_image')
+    @patch('vision_analyzer.load_api_key')
+    @patch('urllib.request.build_opener')
+    @patch('time.sleep')
+    def test_retry_after_normal_within_budget(self, mock_sleep, mock_build_opener, mock_load_key, mock_prepare_image):
+        """Test normal Retry-After within budget"""
+        mock_load_key.return_value = "test-api-key"
+        mock_prepare_image.return_value = {
+            "data_url": "data:image/jpeg;base64,test",
+            "width": 800, "height": 600, "size_bytes": 10000
+        }
+
+        # HTTP 429 with Retry-After: 5 seconds
+        headers = {"Retry-After": "5"}
+        responses = [
+            make_http_error(429, "Rate Limited", headers),
+            make_mock_response(200, SUCCESS_RESPONSE)
+        ]
+        mock_build_opener.return_value = make_mock_opener(responses)
+
+        deadline = time.perf_counter() + 30
+        result = reliability.analyze_with_retry(TEST_IMAGE_PATH, deadline=deadline)
+
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["fallback_used"])
+        # Should have used the 5-second Retry-After
+        retry_after = result["attempt_history"][0].get("retry_after_seconds")
+        self.assertEqual(retry_after, 5.0)
+        # Verify sleep was called with 5 seconds
+        mock_sleep.assert_called_with(5.0)
+
+    @patch('vision_analyzer.prepare_image')
+    @patch('vision_analyzer.load_api_key')
+    @patch('urllib.request.build_opener')
+    @patch('time.sleep')
+    def test_consecutive_rate_limits_stops_sequence(self, mock_sleep, mock_build_opener, mock_load_key, mock_prepare_image):
+        """Test that two consecutive 429 responses stop the retry sequence without claiming provider-wide throttling"""
+        mock_load_key.return_value = "test-api-key"
+        mock_prepare_image.return_value = {
+            "data_url": "data:image/jpeg;base64,test",
+            "width": 800, "height": 600, "size_bytes": 10000
+        }
+
+        # Both models return 429 with Retry-After: 60 seconds
+        headers = {"Retry-After": "60"}
+        responses = [
+            make_http_error(429, "Rate Limited", headers),
+            make_http_error(429, "Rate Limited", headers)
+        ]
+        mock_build_opener.return_value = make_mock_opener(responses)
+
+        deadline = time.perf_counter() + 100
+        result = reliability.analyze_with_retry(TEST_IMAGE_PATH, deadline=deadline)
+
+        self.assertFalse(result["ok"])
+        # Should have attempted primary, waited, then attempted fallback
+        # Fallback also returns 429 with Retry-After: stop sequence
+        self.assertEqual(len(result["attempt_history"]), 2)
+        self.assertEqual(result["attempt_history"][0]["error_category"], "rate_limited")
+        self.assertEqual(result["attempt_history"][1]["error_category"], "rate_limited")
+        # Stop reason indicates consecutive rate limits, not confirmed provider-wide throttling
+        self.assertEqual(result["stop_reason"], "consecutive_rate_limits")
+        # Should have slept for 60 seconds after first 429
+        mock_sleep.assert_called_with(60.0)
+
+    @patch('vision_analyzer.prepare_image')
+    @patch('vision_analyzer.load_api_key')
+    @patch('urllib.request.build_opener')
+    def test_retry_after_malformed_header(self, mock_build_opener, mock_load_key, mock_prepare_image):
         """Test 6: Authentication failure without fallback"""
         mock_load_key.return_value = "test-api-key"
         mock_prepare_image.return_value = {

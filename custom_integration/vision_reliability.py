@@ -574,7 +574,34 @@ def analyze_with_retry(
                 stop_reason = "invalid_image"
             elif _is_rate_limited(result):
                 stop_reason = "rate_limited"
-                # Allow fallback to different model if available
+                # Check if there's a Retry-After header
+                retry_after = _get_retry_after_seconds(result)
+                if retry_after is not None:
+                    # Cap maximum acceptable wait at 300 seconds
+                    if retry_after > 300:
+                        stop_reason = "retry_after_exceeds_max_wait"
+                        break
+                    # Check if we can wait it out within our budget
+                    if deadline is not None:
+                        remaining = deadline - time.perf_counter()
+                        # Need time for cooldown + min viable request
+                        if retry_after + vision.MIN_VIABLE_BUDGET_SECONDS > remaining:
+                            stop_reason = "insufficient_retry_budget"
+                            break
+                    # Wait the full requested cooldown
+                    time.sleep(retry_after)
+                    # After waiting, check if this is the second consecutive 429
+                    # Two consecutive 429s: stop retry sequence. Do not claim
+                    # confirmed provider-wide throttling without explicit evidence.
+                    if len(history) >= 2:
+                        prev_attempt = history[-2]
+                        if prev_attempt.get("error_category") == "rate_limited":
+                            # Second consecutive 429: stop sequence
+                            stop_reason = "consecutive_rate_limits"
+                            break
+                    # After waiting, continue to next model (fallback) - scope still unknown
+                    continue
+                # No Retry-After header: may be model-specific, allow fallback if available
                 if index + 1 < max_attempts and _circuit_breaker.is_available(models[index + 1]):
                     # Continue to fallback (next iteration of loop)
                     continue
@@ -605,11 +632,12 @@ def analyze_with_retry(
                 break
 
             if retry_after is not None:
-                # Cap sleep at remaining budget minus minimum viable
-                max_sleep = max(0, remaining - vision.MIN_VIABLE_BUDGET_SECONDS)
-                sleep_time = min(retry_after, max_sleep)
-                if sleep_time > 0:
-                    time.sleep(sleep_time)
+                # Provider-wide cooldown: never shorten the requested cooldown.
+                # If the full cooldown exceeds remaining budget, stop the retry sequence.
+                if retry_after > remaining:
+                    stop_reason = "insufficient_retry_budget"
+                    break
+                time.sleep(retry_after)
             elif retry_delay > 0:
                 time.sleep(retry_delay)
 
